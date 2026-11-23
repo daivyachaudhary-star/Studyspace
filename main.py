@@ -1604,8 +1604,8 @@ def _friendly_wait(msg):
     return f"The tutor is getting a lot of requests right now. Please wait {when} and try again."
 
 
-AI_STREAM_TIMEOUT_S = 20      # streamed chat replies: longest wait with no data at all
-AI_CHAT_BUDGET_S = 30         # chat replies: aim to give up after about this many seconds in total
+AI_STREAM_TIMEOUT_S = 60      # streamed chat replies: longest wait with no data at all
+AI_CHAT_BUDGET_S = 120        # chat replies: aim to give up after about this many seconds in total
 AI_BATCH_TIMEOUT_S = 100      # practice tests / notes: the whole answer arrives in one piece
 AI_EXTRACT_TIMEOUT_S = 30     # the short "which subject is this photo" call
 
