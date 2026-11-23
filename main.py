@@ -1604,26 +1604,86 @@ def _friendly_wait(msg):
     return f"The tutor is getting a lot of requests right now. Please wait {when} and try again."
 
 
-def _generate_with_fallback(client, contents, config=None):
-    """Try each model in turn. Returns (text, None) or (None, last_error_text)."""
+AI_STREAM_TIMEOUT_S = 20      # streamed chat replies: longest wait with no data at all
+AI_CHAT_BUDGET_S = 30         # chat replies: aim to give up after about this many seconds in total
+AI_BATCH_TIMEOUT_S = 100      # practice tests / notes: the whole answer arrives in one piece
+AI_EXTRACT_TIMEOUT_S = 30     # the short "which subject is this photo" call
+
+
+def _is_timeout(msg):
+    low = (msg or "").lower()
+    return "timed out" in low or "timeout" in low or "deadline" in low
+
+
+def _make_client(api_key, timeout_s=AI_BATCH_TIMEOUT_S):
+    """Gemini client that gives up after timeout_s seconds instead of waiting forever."""
+    try:
+        return genai.Client(
+            api_key=api_key,
+            http_options=types.HttpOptions(timeout=int(timeout_s * 1000)),
+        )
+    except Exception as e:  # noqa: BLE001
+        print(f"[gemini] could not set an HTTP timeout ({e}); using the default client", flush=True)
+        return genai.Client(api_key=api_key)
+
+
+def _stream_text(client, kwargs, on_partial):
+    """Stream one answer. Calls on_partial(text_so_far) at most about three times a second."""
+    parts = []
+    last_push = 0.0
+    for chunk in client.models.generate_content_stream(**kwargs):
+        piece = getattr(chunk, "text", None)
+        if not piece:
+            continue
+        parts.append(piece)
+        now = time.time()
+        if now - last_push >= 0.3:
+            on_partial("".join(parts))
+            last_push = now
+    text = "".join(parts)
+    if text:
+        on_partial(text)
+    return text
+
+
+def _generate_with_fallback(client, contents, config=None, on_partial=None):
+    """Try each model in turn. Returns (text, None) or (None, last_error_text).
+    With on_partial, the answer is streamed and on_partial(text_so_far) is called as it grows."""
     last_err = ""
+    _start = time.time()
+    _chat = on_partial is not None            # a student is waiting for a chat reply
+    _tries = 2 if _chat else 3                # chat: retry a busy model once; background builds keep 3 tries
     for model in _model_chain():
-        for attempt in range(3):
+        for attempt in range(_tries):
+            # Chat only: if the first tries used up the time budget, stop instead of starting a slow new try.
+            if _chat and last_err and time.time() - _start > AI_CHAT_BUDGET_S - AI_STREAM_TIMEOUT_S:
+                return None, last_err + " (timed out: the chat time limit was reached)"
             try:
                 kwargs = {"model": model, "contents": contents}
                 if config is not None:
                     kwargs["config"] = config
                 _t0 = time.time()
-                _text = client.models.generate_content(**kwargs).text
+                if on_partial is None:
+                    _text = client.models.generate_content(**kwargs).text
+                else:
+                    _text = _stream_text(client, kwargs, on_partial)
+                if not _text:
+                    raise ValueError("empty reply from model")
                 print(f"[gemini] ANSWERED model={model} seconds={time.time() - _t0:.1f}", flush=True)
                 return _text, None
             except Exception as e:  # noqa: BLE001
                 last_err = str(e)
                 print(f"[gemini] model={model} attempt={attempt} error={last_err[:400]}", flush=True)
-                if _is_transient(last_err) and attempt < 2:
-                    time.sleep(2 * (attempt + 1))
+                if on_partial is not None:
+                    try:
+                        on_partial("")  # never leave half an answer from a failed try on screen
+                    except Exception:  # noqa: BLE001
+                        pass
+                if _is_transient(last_err) and attempt < _tries - 1:
+                    if not _chat:
+                        time.sleep(2 * (attempt + 1))
                     continue
-                break  # 429 / 404 / other: go to the next model
+                break  # 429 / 404 / timeout / other: go to the next model
     return None, last_err
 
 
@@ -1652,7 +1712,7 @@ def extract_and_store_topic_details(prompt, image_bytes, mime_type, user_email):
        return
 
 
-   client = genai.Client(api_key=api_key)
+   client = _make_client(api_key, AI_EXTRACT_TIMEOUT_S)
    extraction_prompt = (
        "Analyze this prompt/image and extract the academic metadata as JSON with keys: "
        "'subject', 'topic', 'specific_area', 'content_summary'. "
@@ -1742,6 +1802,7 @@ def generate_ai_response(
        grade="",
        user_email="",
        history=None,
+       on_partial=None,
 ):
    essay_keywords = [
        "write an essay",
@@ -1811,10 +1872,15 @@ def generate_ai_response(
    # image uploads are far rarer than ordinary text follow-ups, so this adds
    # roughly one extra call per worksheet upload rather than doubling every turn.
    if image_bytes:
-       extract_and_store_topic_details(prompt, image_bytes, mime_type, user_email)
+       threading.Thread(
+           target=extract_and_store_topic_details,
+           args=(prompt, image_bytes, mime_type, user_email),
+           name="ss-extract-topic",
+           daemon=True,
+       ).start()
 
 
-   client = genai.Client(api_key=api_key)
+   client = _make_client(api_key, AI_STREAM_TIMEOUT_S if on_partial is not None else AI_BATCH_TIMEOUT_S)
    grade_context = f" Target academic level: {grade}." if grade else ""
    academic_guardrail = (
        " ACADEMIC INTEGRITY RULE: The only thing you refuse is writing a student's whole essay, report or "
@@ -1911,7 +1977,7 @@ def generate_ai_response(
 
 
    # Try the main model first, then fall back to the others (each has its own quota)
-   text, err = _generate_with_fallback(client, contents, config)
+   text, err = _generate_with_fallback(client, contents, config, on_partial=on_partial)
    if text is not None:
        if user_email:
            _global_add()
@@ -1920,6 +1986,8 @@ def generate_ai_response(
        refund_rpd(user_email)   # Gemini failed, so don't charge the student a request
    if _is_rate_limited(err):
        return _friendly_wait(err)
+   if _is_timeout(err):
+       return "The tutor took too long to answer. Please send your message again."
    if _is_transient(err):
        return "The tutor hit a temporary problem on Google's side. Please send your message again in a few seconds."
    print(f"[gemini] unhandled error shown to student as generic: {err[:300]}", flush=True)
@@ -4195,7 +4263,12 @@ def _start_reply_job(chat_session_id, user_email, prompt, help_stage, ai_kwargs=
 
    def work():
        try:
-           reply = producer() if producer else generate_ai_response(**ai_kwargs)
+           if producer:
+               reply = producer()
+           else:
+               def _push_partial(text, _job=job):
+                   _job["partial"] = text
+               reply = generate_ai_response(on_partial=_push_partial, **ai_kwargs)
        except Exception as e:  # noqa: BLE001
            print(f"[reply-job] failed: {e}", flush=True)
            refund_rpd(user_email)
@@ -4309,7 +4382,11 @@ def _wait_for_reply(job_id, text):
    if job is None or job["status"] != "running" or time.time() - job["started"] > REPLY_TIMEOUT_SECONDS:
        st.rerun()  # full page run: adds the finished reply to the chat
        return
-   st.markdown(f"*{text}*")
+   _partial = job.get("partial")
+   if _partial:
+       st.markdown(_partial + " ▌")
+   else:
+       st.markdown(f"*{text}*")
 
 
 def render_tutor(profile):
