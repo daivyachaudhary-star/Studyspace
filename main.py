@@ -1606,6 +1606,7 @@ def _friendly_wait(msg):
 
 AI_STREAM_TIMEOUT_S = 60      # streamed chat replies: longest wait with no data at all
 AI_CHAT_BUDGET_S = 120        # chat replies: aim to give up after about this many seconds in total
+AI_FAST_MODEL_TIMEOUT_S = 30  # Flash-Lite models: Google rejects anything under 10 s; if no answer after this long, move on to the next model
 AI_BATCH_TIMEOUT_S = 100      # practice tests / notes: the whole answer arrives in one piece
 AI_EXTRACT_TIMEOUT_S = 30     # the short "which subject is this photo" call
 
@@ -1637,13 +1638,22 @@ def _stream_text(client, kwargs, on_partial):
             continue
         parts.append(piece)
         now = time.time()
-        if now - last_push >= 0.3:
+        if now - last_push >= 0.1:
             on_partial("".join(parts))
             last_push = now
     text = "".join(parts)
     if text:
         on_partial(text)
     return text
+
+
+def _gemini_debug_log(line):
+    """Temporary: also writes each Gemini result to gemini_debug.log next to main.py, so a problem can be read from a file."""
+    try:
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "gemini_debug.log"), "a", encoding="utf-8") as _f:
+            _f.write(time.strftime("%H:%M:%S") + " " + line + "\n")
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def _generate_with_fallback(client, contents, config=None, on_partial=None):
@@ -1654,14 +1664,24 @@ def _generate_with_fallback(client, contents, config=None, on_partial=None):
     _chat = on_partial is not None            # a student is waiting for a chat reply
     _tries = 2 if _chat else 3                # chat: retry a busy model once; background builds keep 3 tries
     for model in _model_chain():
-        for attempt in range(_tries):
+        _fast = _chat and "flash-lite" in model   # fast models: one quick try, then move on (no retry, short timeout)
+        _model_tries = 2 if _fast else _tries   # fast models: one quick retry, because Google's 503 busy errors are usually gone a second later
+        for attempt in range(_model_tries):
             # Chat only: if the first tries used up the time budget, stop instead of starting a slow new try.
             if _chat and last_err and time.time() - _start > AI_CHAT_BUDGET_S - AI_STREAM_TIMEOUT_S:
                 return None, last_err + " (timed out: the chat time limit was reached)"
             try:
                 kwargs = {"model": model, "contents": contents}
-                if config is not None:
-                    kwargs["config"] = config
+                _cfg = config
+                if _fast:
+                    try:
+                        _opts = types.HttpOptions(timeout=int(AI_FAST_MODEL_TIMEOUT_S * 1000))
+                        _cfg = (config.model_copy(update={"http_options": _opts}) if config is not None
+                                else types.GenerateContentConfig(http_options=_opts))
+                    except Exception:  # noqa: BLE001
+                        _cfg = config
+                if _cfg is not None:
+                    kwargs["config"] = _cfg
                 _t0 = time.time()
                 if on_partial is None:
                     _text = client.models.generate_content(**kwargs).text
@@ -1670,16 +1690,13 @@ def _generate_with_fallback(client, contents, config=None, on_partial=None):
                 if not _text:
                     raise ValueError("empty reply from model")
                 print(f"[gemini] ANSWERED model={model} seconds={time.time() - _t0:.1f}", flush=True)
+                _gemini_debug_log(f"ANSWERED model={model} attempt={attempt} seconds={time.time() - _t0:.1f}")
                 return _text, None
             except Exception as e:  # noqa: BLE001
                 last_err = str(e)
                 print(f"[gemini] model={model} attempt={attempt} error={last_err[:400]}", flush=True)
-                if on_partial is not None:
-                    try:
-                        on_partial("")  # never leave half an answer from a failed try on screen
-                    except Exception:  # noqa: BLE001
-                        pass
-                if _is_transient(last_err) and attempt < _tries - 1:
+                _gemini_debug_log(f"FAILED model={model} attempt={attempt} after={time.time() - _start:.1f}s error={last_err[:400]}")
+                if _is_transient(last_err) and attempt < _model_tries - 1:
                     if not _chat:
                         time.sleep(2 * (attempt + 1))
                     continue
@@ -4267,7 +4284,8 @@ def _start_reply_job(chat_session_id, user_email, prompt, help_stage, ai_kwargs=
                reply = producer()
            else:
                def _push_partial(text, _job=job):
-                   _job["partial"] = text
+                   if text:  # never blank the screen: a failed try keeps its text visible until the next try replaces it
+                       _job["partial"] = text
                reply = generate_ai_response(on_partial=_push_partial, **ai_kwargs)
        except Exception as e:  # noqa: BLE001
            print(f"[reply-job] failed: {e}", flush=True)
@@ -4374,17 +4392,24 @@ def _render_chat_body(msg, idx):
        st.markdown(msg["content"])
 
 
-@st.fragment(run_every=1)
+@st.fragment(run_every=0.1)
 def _wait_for_reply(job_id, text):
    """Shows 'Thinking...' and checks once a second whether the reply is ready. This is a fragment, so the
    page run itself ends at once (old page elements are cleared) and only this small part keeps refreshing."""
    job = _get_reply_job(job_id)
-   if job is None or job["status"] != "running" or time.time() - job["started"] > REPLY_TIMEOUT_SECONDS:
+   _timed_out = job is not None and time.time() - job["started"] > REPLY_TIMEOUT_SECONDS
+   _partial = job.get("partial") if job else None
+   _shown = min(job.get("shown", 0), len(_partial)) if _partial else 0
+   _still_typing = bool(job) and job["status"] == "done" and bool(_partial) and _shown < len(_partial) and not _timed_out
+   if job is None or _timed_out or (job["status"] != "running" and not _still_typing):
        st.rerun()  # full page run: adds the finished reply to the chat
        return
-   _partial = job.get("partial")
    if _partial:
-       st.markdown(_partial + " ▌")
+       # Typing effect: reveal at an even pace, faster when there is a lot of text waiting.
+       _gap = len(_partial) - _shown
+       _shown = min(len(_partial), _shown + max(4, _gap // 8))
+       job["shown"] = _shown
+       st.markdown(_partial[:_shown] + (" \u258c" if job["status"] == "running" or _shown < len(_partial) else ""))
    else:
        st.markdown(f"*{text}*")
 
